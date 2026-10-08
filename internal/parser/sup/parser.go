@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"image/draw"
+	"iter"
 	"math"
 
 	"pixelsup-go/internal/model"
@@ -73,72 +74,94 @@ type frameAtPTS struct {
 // Timing conversion follows PGS 90kHz ticks -> milliseconds with the same
 // compatibility fallbacks used by the Python implementation.
 func ParseCuesAndFrames(data []byte) ([]model.RenderedCue, error) {
-	segments, err := ParseSegments(data)
-	if err != nil {
-		return nil, err
-	}
-
-	palettes := make(map[int]map[uint8]paletteEntry)
-	objects := make(map[int]objectDefinition)
-	assemblies := make(map[int]objectAssembly)
-	state := displaySetState{}
-	frames := make([]frameAtPTS, 0, len(segments)/4)
-
-	for idx, seg := range segments {
-		switch seg.Type {
-		case segmentPCS:
-			nextState, pcsErr := parsePCS(seg.Body, seg.PTS90K)
-			if pcsErr != nil {
-				return nil, fmt.Errorf("PCS parse failed at segment %d: %w", idx, pcsErr)
-			}
-			state = nextState
-
-		case segmentPDS:
-			if pdsErr := parsePDS(seg.Body, palettes); pdsErr != nil {
-				return nil, fmt.Errorf("PDS parse failed at segment %d: %w", idx, pdsErr)
-			}
-
-		case segmentODS:
-			if odsErr := parseODS(seg.Body, objects, assemblies); odsErr != nil {
-				return nil, fmt.Errorf("ODS parse failed at segment %d: %w", idx, odsErr)
-			}
-
-		case segmentEND:
-			if frame, ok := finalizeDisplaySet(state, palettes, objects); ok {
-				frames = append(frames, frameAtPTS{pts90k: state.pts90k, frame: frame})
-			}
-			// END starts a fresh display set. Persistent palette/object stores are kept.
-			state = displaySetState{}
+	rendered := make([]model.RenderedCue, 0)
+	for cue, err := range IterateCues(data) {
+		if err != nil {
+			return nil, err
 		}
+		rendered = append(rendered, cue)
 	}
-
-	if len(frames) == 0 {
-		return []model.RenderedCue{}, nil
-	}
-
-	rendered := make([]model.RenderedCue, 0, len(frames))
-	for i := 0; i < len(frames); i++ {
-		startMS := int(math.Round(float64(frames[i].pts90k) / 90.0))
-		endMS := startMS + 2_000
-		if i+1 < len(frames) {
-			endMS = int(math.Round(float64(frames[i+1].pts90k) / 90.0))
-		}
-		if endMS <= startMS {
-			// Keep cues visible when timestamps are duplicated or out-of-order.
-			endMS = startMS + 500
-		}
-
-		rendered = append(rendered, model.RenderedCue{
-			Cue: model.SubtitleCue{
-				Index:   i + 1,
-				StartMS: startMS,
-				EndMS:   endMS,
-			},
-			Frame: frames[i].frame,
-		})
-	}
-
 	return rendered, nil
+}
+
+// IterateCues is the streaming form of ParseCuesAndFrames: frames are rendered
+// and yielded one display set at a time so callers can release each frame
+// before the next is decoded. A cue's EndMS depends on the next cue's start,
+// so iteration keeps a one-frame lookahead.
+func IterateCues(data []byte) iter.Seq2[model.RenderedCue, error] {
+	return func(yield func(model.RenderedCue, error) bool) {
+		segments, err := ParseSegments(data)
+		if err != nil {
+			yield(model.RenderedCue{}, err)
+			return
+		}
+
+		palettes := make(map[int]map[uint8]paletteEntry)
+		objects := make(map[int]objectDefinition)
+		assemblies := make(map[int]objectAssembly)
+		state := displaySetState{}
+
+		index := 0
+		var pending *frameAtPTS
+		emit := func(f frameAtPTS, endMS int) bool {
+			index++
+			startMS := int(math.Round(float64(f.pts90k) / 90.0))
+			if endMS <= startMS {
+				// Keep cues visible when timestamps are duplicated or out-of-order.
+				endMS = startMS + 500
+			}
+			return yield(model.RenderedCue{
+				Cue: model.SubtitleCue{
+					Index:   index,
+					StartMS: startMS,
+					EndMS:   endMS,
+				},
+				Frame: f.frame,
+			}, nil)
+		}
+
+		for idx, seg := range segments {
+			switch seg.Type {
+			case segmentPCS:
+				nextState, pcsErr := parsePCS(seg.Body, seg.PTS90K)
+				if pcsErr != nil {
+					yield(model.RenderedCue{}, fmt.Errorf("PCS parse failed at segment %d: %w", idx, pcsErr))
+					return
+				}
+				state = nextState
+
+			case segmentPDS:
+				if pdsErr := parsePDS(seg.Body, palettes); pdsErr != nil {
+					yield(model.RenderedCue{}, fmt.Errorf("PDS parse failed at segment %d: %w", idx, pdsErr))
+					return
+				}
+
+			case segmentODS:
+				if odsErr := parseODS(seg.Body, objects, assemblies); odsErr != nil {
+					yield(model.RenderedCue{}, fmt.Errorf("ODS parse failed at segment %d: %w", idx, odsErr))
+					return
+				}
+
+			case segmentEND:
+				if frame, ok := finalizeDisplaySet(state, palettes, objects); ok {
+					current := frameAtPTS{pts90k: state.pts90k, frame: frame}
+					if pending != nil {
+						if !emit(*pending, int(math.Round(float64(current.pts90k)/90.0))) {
+							return
+						}
+					}
+					pending = &current
+				}
+				// END starts a fresh display set. Persistent palette/object stores are kept.
+				state = displaySetState{}
+			}
+		}
+
+		if pending != nil {
+			startMS := int(math.Round(float64(pending.pts90k) / 90.0))
+			emit(*pending, startMS+2_000)
+		}
+	}
 }
 
 func parsePCS(body []byte, pts90k int) (displaySetState, error) {

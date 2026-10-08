@@ -4,16 +4,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+
 	"pixelsup-go/internal/ocr"
-	"strings"
 )
 
-// OCR seams are package variables so command tests can replace external OCR execution.
-var runOCROnOutput = ocr.RunOCROnOutput
-var runOCROnOutputWithDump = ocr.RunOCROnOutputWithDump
+// OCRRunFunc executes the OCR stage over a parse/export output directory. It
+// is a field on RootCommand so tests inject fakes per command instance instead
+// of mutating package-level variables.
+type OCRRunFunc func(outputDir, configPath string, strict bool, responseDumpDir string, progressCB ocr.ProgressFunc) (string, error)
 
-func runOCRCommand(args []string, out io.Writer) error {
-	if ocrHelpFlagPresent(args) {
+func runOCRCommand(args []string, out io.Writer, runOCR OCRRunFunc) error {
+	if helpFlagPresent(args) {
 		writeOCRUsage(out)
 		return nil
 	}
@@ -22,66 +23,34 @@ func runOCRCommand(args []string, out io.Writer) error {
 	configPath := "ocr_config.yaml"
 	responseDumpDir := ""
 	strict := false
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch arg {
-		case "--config":
-			if i+1 >= len(args) {
-				return errors.New("failed to parse ocr flags: flag needs an argument: --config")
-			}
-			configPath = args[i+1]
-			i++
-		case "--strict":
-			strict = true
-		case "--dump-paddle-responses":
-			if i+1 >= len(args) {
-				return errors.New("failed to parse ocr flags: flag needs an argument: --dump-paddle-responses")
-			}
-			responseDumpDir = args[i+1]
-			i++
-		case "-h", "--help":
-			writeOCRUsage(out)
-			return nil
-		default:
-			if strings.HasPrefix(arg, "-") {
-				return fmt.Errorf("failed to parse ocr flags: unknown flag: %s", arg)
-			}
-			if outputDir != "" {
-				return errors.New("ocr requires exactly one output directory")
-			}
-			outputDir = arg
-		}
+	positionals, err := parseCommandFlags("ocr", args, []flagSpec{
+		{names: []string{"--config"}, takesValue: true, set: func(v string) error { configPath = v; return nil }},
+		{names: []string{"--strict"}, set: func(string) error { strict = true; return nil }},
+		{names: []string{"--dump-paddle-responses"}, takesValue: true, set: func(v string) error { responseDumpDir = v; return nil }},
+	})
+	if err != nil {
+		return err
 	}
 
-	if outputDir == "" {
+	switch len(positionals) {
+	case 0:
 		return errors.New("ocr requires one output directory argument")
+	case 1:
+		outputDir = positionals[0]
+	default:
+		return errors.New("ocr requires exactly one output directory")
 	}
 
 	progress := func(done, total int, _ string) {
 		progressLine(out, "OCR", done, total)
 	}
-	var outPath string
-	var err error
-	if responseDumpDir != "" {
-		outPath, err = runOCROnOutputWithDump(outputDir, configPath, strict, responseDumpDir, progress)
-	} else {
-		outPath, err = runOCROnOutput(outputDir, configPath, strict, progress)
-	}
+	outPath, err := runOCR(outputDir, configPath, strict, responseDumpDir, progress)
 	if err != nil {
 		return err
 	}
 	progressDone(out)
 	_, _ = fmt.Fprintf(out, "OCR timeline written to: %s\n", outPath)
 	return nil
-}
-
-func ocrHelpFlagPresent(args []string) bool {
-	for _, arg := range args {
-		if arg == "-h" || arg == "--help" {
-			return true
-		}
-	}
-	return false
 }
 
 func writeOCRUsage(w io.Writer) {

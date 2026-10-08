@@ -40,27 +40,7 @@ type paddleTextBox struct {
 	Bottom float64
 }
 
-func paddleSheetTextWithRetry(config PaddleOCRConfig, imagePath string, expectedCount int) (string, error) {
-	attempts := paddleMaxRetries + 1
-	var lastErr error
-	for attempt := 0; attempt < attempts; attempt++ {
-		text, err := paddleSheetText(config, imagePath, expectedCount)
-		if err == nil {
-			return text, nil
-		}
-		lastErr = err
-		if !shouldRetryOCRError(err) || attempt >= attempts-1 {
-			break
-		}
-		if paddleRetryBackoffSeconds > 0 {
-			backoffSeconds := paddleRetryBackoffSeconds * math.Pow(2, float64(attempt))
-			sleepFn(time.Duration(backoffSeconds * float64(time.Second)))
-		}
-	}
-	return "", fmt.Errorf("OCR failed for sheet %s after %d attempts: %w", filepath.Base(imagePath), attempts, lastErr)
-}
-
-func paddleSheetText(config PaddleOCRConfig, imagePath string, _ int) (string, error) {
+func paddleSheetText(config PaddleOCRConfig, imagePath string, responseDumpPath string) (string, error) {
 	file, err := os.Open(imagePath)
 	if err != nil {
 		return "", fmt.Errorf("open sheet image %s: %w", imagePath, err)
@@ -91,9 +71,13 @@ func paddleSheetText(config PaddleOCRConfig, imagePath string, _ int) (string, e
 		return "", err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(paddleTimeoutSeconds)*time.Second)
+	timeoutSeconds := config.TimeoutSeconds
+	if timeoutSeconds <= 0 {
+		timeoutSeconds = paddleTimeoutSeconds
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSeconds)*time.Second)
 	defer cancel()
-	client := getHTTPClient(paddleTimeoutSeconds)
+	client := getHTTPClient(timeoutSeconds)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, config.APIURL, &body)
 	if err != nil {
 		return "", fmt.Errorf("build paddle OCR request: %w", err)
@@ -109,7 +93,7 @@ func paddleSheetText(config PaddleOCRConfig, imagePath string, _ int) (string, e
 			JobID string `json:"jobId"`
 		} `json:"data"`
 	}
-	if err := decodePaddleResponse(resp, &submitted, config.APIURL, config.ResponseDumpPath, "submit"); err != nil {
+	if err := decodePaddleResponse(resp, &submitted, config.APIURL, responseDumpPath, "submit"); err != nil {
 		return "", err
 	}
 	if submitted.Data.JobID == "" {
@@ -136,7 +120,7 @@ func paddleSheetText(config PaddleOCRConfig, imagePath string, _ int) (string, e
 		if err != nil {
 			return "", fmt.Errorf("poll paddle OCR job: %w", err)
 		}
-		if err := decodePaddleResponse(resp, &status, pollURL, config.ResponseDumpPath, "poll"); err != nil {
+		if err := decodePaddleResponse(resp, &status, pollURL, responseDumpPath, "poll"); err != nil {
 			return "", err
 		}
 		switch status.Data.State {
@@ -152,7 +136,7 @@ func paddleSheetText(config PaddleOCRConfig, imagePath string, _ int) (string, e
 			if status.Data.Result.JSONURL == "" {
 				return "", &ocrSchemaError{Message: "decode paddle OCR response: missing data.resultUrl.jsonUrl"}
 			}
-			return downloadPaddleMarkdown(ctx, client, status.Data.Result.JSONURL, config.ResponseDumpPath)
+			return downloadPaddleMarkdown(ctx, client, status.Data.Result.JSONURL, responseDumpPath)
 		default:
 			return "", &ocrSchemaError{Message: "decode paddle OCR response: unexpected job state " + status.Data.State}
 		}
@@ -368,12 +352,15 @@ func extractPaddleBounds(pruned struct {
 		return box[0], box[1], box[2], box[3], true
 	}
 	if idx < len(pruned.DTPolys) && len(pruned.DTPolys[idx]) > 0 {
-		left := pruned.DTPolys[idx][0][0]
-		right := left
-		top := pruned.DTPolys[idx][0][1]
-		bottom := top
+		var left, right, top, bottom float64
+		found := false
 		for _, point := range pruned.DTPolys[idx] {
 			if len(point) < 2 {
+				continue
+			}
+			if !found {
+				left, right, top, bottom = point[0], point[0], point[1], point[1]
+				found = true
 				continue
 			}
 			if point[0] < left {
@@ -389,7 +376,9 @@ func extractPaddleBounds(pruned struct {
 				bottom = point[1]
 			}
 		}
-		return left, top, right, bottom, true
+		if found {
+			return left, top, right, bottom, true
+		}
 	}
 	return 0, 0, 0, 0, false
 }

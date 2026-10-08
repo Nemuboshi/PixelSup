@@ -36,10 +36,10 @@ type OpenAILLMConfig struct {
 }
 
 type PaddleOCRConfig struct {
-	APIURL           string
-	Token            string
-	Model            string
-	ResponseDumpPath string
+	APIURL         string
+	Token          string
+	Model          string
+	TimeoutSeconds int
 }
 
 // ProgressFunc reports per-sheet OCR progress while RunOCROnOutput iterates sheets.
@@ -61,7 +61,6 @@ const paddleUseDocOrientationClassify = false
 const paddleUseDocUnwarping = false
 const paddleUseTextlineOrientation = false
 const maxOCRResponseBytes = 8 << 20
-const maxOCRResponseBodyBytes = maxOCRResponseBytes
 
 const DefaultJADigitsOCRPrompt = "OCR only. Output exactly {expected_count} dialogue lines in top-to-bottom order. Insert a standalone line \"0123456789\" only between adjacent dialogue lines. Do not output a leading or trailing separator. Do not include JSON or explanation."
 
@@ -69,10 +68,6 @@ var (
 	digitsSeparatorPattern = regexp.MustCompile(`\s*0123456789\s*`)
 )
 
-var callOpenAIDigitsText = ocrOpenAIDigitsText
-var callOpenAIDigitsTextWithRetry = ocrOpenAIDigitsTextWithRetry
-var callPaddleSheetTextWithRetry = paddleSheetTextWithRetry
-var sleepFn = func(d time.Duration) { time.Sleep(d) }
 var sharedTransport = &http.Transport{
 	Proxy:             http.ProxyFromEnvironment,
 	MaxIdleConns:      100,
@@ -139,7 +134,9 @@ func LoadOCRConfig(path string) (OCRConfig, error) {
 			RetryBackoffSeconds: defaultRetryBackoffSeconds,
 			MaxTokens:           defaultOpenAIMaxTokens,
 		},
-		PaddleOCR: PaddleOCRConfig{},
+		PaddleOCR: PaddleOCRConfig{
+			TimeoutSeconds: paddleTimeoutSeconds,
+		},
 	}
 
 	var doc struct {
@@ -158,9 +155,10 @@ func LoadOCRConfig(path string) (OCRConfig, error) {
 			PromptTemplate      *string  `yaml:"prompt_template"`
 		} `yaml:"openai_llm"`
 		PaddleOCR struct {
-			APIURL string `yaml:"api_url"`
-			Token  string `yaml:"token"`
-			Model  string `yaml:"model"`
+			APIURL         string `yaml:"api_url"`
+			Token          string `yaml:"token"`
+			Model          string `yaml:"model"`
+			TimeoutSeconds *int   `yaml:"timeout_seconds"`
 		} `yaml:"paddle_ocr"`
 	}
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
@@ -200,6 +198,9 @@ func LoadOCRConfig(path string) (OCRConfig, error) {
 	if cfg.PaddleOCR.Model == "" {
 		cfg.PaddleOCR.Model = defaultPaddleModel
 	}
+	if doc.PaddleOCR.TimeoutSeconds != nil {
+		cfg.PaddleOCR.TimeoutSeconds = *doc.PaddleOCR.TimeoutSeconds
+	}
 
 	if cfg.MaxConcurrency <= 0 {
 		return OCRConfig{}, errors.New("ocr.max_concurrency must be > 0")
@@ -227,6 +228,9 @@ func LoadOCRConfig(path string) (OCRConfig, error) {
 	if cfg.Provider == ProviderPaddleOCR {
 		if cfg.PaddleOCR.APIURL == "" || cfg.PaddleOCR.Token == "" {
 			return OCRConfig{}, errors.New("ocr_config.yaml missing required fields for paddle_ocr: paddle_ocr.api_url, paddle_ocr.token")
+		}
+		if cfg.PaddleOCR.TimeoutSeconds <= 0 {
+			return OCRConfig{}, errors.New("paddle_ocr.timeout_seconds must be > 0")
 		}
 	}
 

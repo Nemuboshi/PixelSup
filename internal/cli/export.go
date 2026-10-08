@@ -4,19 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 
 	"pixelsup-go/internal/pipeline"
 )
 
-type exportOptions struct {
-	input  string
-	output string
-}
-
 // runExportCommand parses flags and delegates per-cue export to the pipeline package.
 func runExportCommand(args []string, out io.Writer) error {
-	if exportHelpFlagPresent(args) {
+	if helpFlagPresent(args) {
 		writeExportUsage(out)
 		return nil
 	}
@@ -43,13 +37,25 @@ func runExportCommand(args []string, out io.Writer) error {
 	return nil
 }
 
-func exportHelpFlagPresent(args []string) bool {
-	for _, arg := range args {
-		if arg == "-h" || arg == "--help" {
-			return true
-		}
+type exportOptions struct {
+	input  string
+	output string
+}
+
+func parseExportArgs(args []string) (exportOptions, error) {
+	opts := exportOptions{}
+	inputs, err := parseCommandFlags("export", args, []flagSpec{
+		{names: []string{"-o", "--output"}, takesValue: true, set: func(v string) error { opts.output = v; return nil }},
+	})
+	if err != nil {
+		return opts, err
 	}
-	return false
+
+	if len(inputs) != 1 {
+		return opts, errors.New("export requires exactly one input path")
+	}
+	opts.input = inputs[0]
+	return opts, nil
 }
 
 func writeExportUsage(w io.Writer) {
@@ -59,32 +65,4 @@ func writeExportUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "Options:")
 	_, _ = fmt.Fprintln(w, "  -o, --output <outdir>  Output directory. Default derived from input path")
 	_, _ = fmt.Fprintln(w, "  -h, --help             Show export help")
-}
-
-func parseExportArgs(args []string) (exportOptions, error) {
-	opts := exportOptions{}
-	inputs := make([]string, 0, 1)
-
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch arg {
-		case "-o", "--output":
-			if i+1 >= len(args) {
-				return opts, fmt.Errorf("failed to parse export flags: flag needs an argument: %s", arg)
-			}
-			opts.output = args[i+1]
-			i++
-		default:
-			if strings.HasPrefix(arg, "-") {
-				return opts, fmt.Errorf("failed to parse export flags: unknown flag: %s", arg)
-			}
-			inputs = append(inputs, arg)
-		}
-	}
-
-	if len(inputs) != 1 {
-		return opts, errors.New("export requires exactly one input path")
-	}
-	opts.input = inputs[0]
-	return opts, nil
 }

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"strconv"
-	"strings"
 
 	"pixelsup-go/internal/compose"
 	"pixelsup-go/internal/pipeline"
@@ -23,7 +22,7 @@ type parserOptions struct {
 
 // runParserCommand parses flags and delegates the actual work to the pipeline package.
 func runParserCommand(args []string, out io.Writer) error {
-	if parserHelpFlagPresent(args) {
+	if helpFlagPresent(args) {
 		writeParserUsage(out)
 		return nil
 	}
@@ -61,72 +60,29 @@ func runParserCommand(args []string, out io.Writer) error {
 	return nil
 }
 
-func parserHelpFlagPresent(args []string) bool {
-	for _, arg := range args {
-		if arg == "-h" || arg == "--help" {
-			return true
-		}
-	}
-	return false
-}
-
 func parseParserArgs(args []string) (parserOptions, error) {
 	opts := parserOptions{limit: 6, maxWidth: 1080, padding: 10, layout: compose.LayoutDigits}
-	inputs := make([]string, 0, 1)
-
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch arg {
-		case "-o", "--output":
-			if i+1 >= len(args) {
-				return opts, fmt.Errorf("failed to parse parse flags: flag needs an argument: %s", arg)
-			}
-			opts.output = args[i+1]
-			i++
-		case "--limit":
-			if i+1 >= len(args) {
-				return opts, errors.New("failed to parse parse flags: flag needs an argument: --limit")
-			}
-			value, err := strconv.Atoi(args[i+1])
+	intFlag := func(dst *int, errMsg string) func(string) error {
+		return func(value string) error {
+			n, err := strconv.Atoi(value)
 			if err != nil {
-				return opts, errors.New("--limit must be an integer")
+				return errors.New(errMsg)
 			}
-			opts.limit = value
-			i++
-		case "--layout":
-			if i+1 >= len(args) {
-				return opts, errors.New("failed to parse parse flags: flag needs an argument: --layout")
-			}
-			opts.layout = compose.SheetLayout(args[i+1])
-			i++
-		case "--max-width":
-			if i+1 >= len(args) {
-				return opts, errors.New("failed to parse parse flags: flag needs an argument: --max-width")
-			}
-			value, err := strconv.Atoi(args[i+1])
-			if err != nil {
-				return opts, errors.New("--max-width must be an integer")
-			}
-			opts.maxWidth = value
-			i++
-		case "--padding":
-			if i+1 >= len(args) {
-				return opts, errors.New("failed to parse parse flags: flag needs an argument: --padding")
-			}
-			value, err := strconv.Atoi(args[i+1])
-			if err != nil {
-				return opts, errors.New("--padding must be an integer")
-			}
-			opts.padding = value
-			i++
-		case "--force-white":
-			opts.forceWhite = true
-		default:
-			if strings.HasPrefix(arg, "-") {
-				return opts, fmt.Errorf("failed to parse parse flags: unknown flag: %s", arg)
-			}
-			inputs = append(inputs, arg)
+			*dst = n
+			return nil
 		}
+	}
+
+	inputs, err := parseCommandFlags("parse", args, []flagSpec{
+		{names: []string{"-o", "--output"}, takesValue: true, set: func(v string) error { opts.output = v; return nil }},
+		{names: []string{"--limit"}, takesValue: true, set: intFlag(&opts.limit, "--limit must be an integer")},
+		{names: []string{"--layout"}, takesValue: true, set: func(v string) error { opts.layout = compose.SheetLayout(v); return nil }},
+		{names: []string{"--max-width"}, takesValue: true, set: intFlag(&opts.maxWidth, "--max-width must be an integer")},
+		{names: []string{"--padding"}, takesValue: true, set: intFlag(&opts.padding, "--padding must be an integer")},
+		{names: []string{"--force-white"}, set: func(string) error { opts.forceWhite = true; return nil }},
+	})
+	if err != nil {
+		return opts, err
 	}
 
 	if len(inputs) != 1 {

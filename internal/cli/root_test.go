@@ -489,10 +489,8 @@ func TestExecute_OCR_ArgumentErrors(t *testing.T) {
 }
 
 func TestExecute_OCR_Success_WithInjectedRunner(t *testing.T) {
-	original := runOCROnOutput
-	t.Cleanup(func() { runOCROnOutput = original })
-
-	runOCROnOutput = func(outputDir, configPath string, strict bool, progressCB ocr.ProgressFunc) (string, error) {
+	root := BuildRootCommand()
+	root.ocrRunner = func(outputDir, configPath string, strict bool, dumpDir string, progressCB ocr.ProgressFunc) (string, error) {
 		if outputDir != "sample-out" {
 			t.Fatalf("unexpected outputDir: %q", outputDir)
 		}
@@ -502,6 +500,9 @@ func TestExecute_OCR_Success_WithInjectedRunner(t *testing.T) {
 		if strict {
 			t.Fatalf("expected strict=false by default")
 		}
+		if dumpDir != "" {
+			t.Fatalf("expected empty dump dir by default, got %q", dumpDir)
+		}
 		if progressCB == nil {
 			t.Fatalf("expected non-nil progress callback")
 		}
@@ -510,7 +511,6 @@ func TestExecute_OCR_Success_WithInjectedRunner(t *testing.T) {
 		return filepath.Join(outputDir, "timeline.srt"), nil
 	}
 
-	root := BuildRootCommand()
 	var out bytes.Buffer
 	var err bytes.Buffer
 	code := root.Execute([]string{"ocr", "sample-out"}, &out, &err)
@@ -532,10 +532,8 @@ func TestExecute_OCR_Success_WithInjectedRunner(t *testing.T) {
 }
 
 func TestExecute_OCR_StrictFlag_WithInjectedRunner(t *testing.T) {
-	original := runOCROnOutput
-	t.Cleanup(func() { runOCROnOutput = original })
-
-	runOCROnOutput = func(outputDir, configPath string, strict bool, progressCB ocr.ProgressFunc) (string, error) {
+	root := BuildRootCommand()
+	root.ocrRunner = func(outputDir, configPath string, strict bool, dumpDir string, progressCB ocr.ProgressFunc) (string, error) {
 		if !strict {
 			t.Fatalf("expected strict=true when --strict is provided")
 		}
@@ -547,7 +545,6 @@ func TestExecute_OCR_StrictFlag_WithInjectedRunner(t *testing.T) {
 		return filepath.Join(outputDir, "timeline.srt"), nil
 	}
 
-	root := BuildRootCommand()
 	var out bytes.Buffer
 	var err bytes.Buffer
 	code := root.Execute([]string{"ocr", "sample-out", "--strict"}, &out, &err)

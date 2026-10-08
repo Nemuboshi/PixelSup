@@ -55,6 +55,7 @@ paddle_ocr:
   api_url: "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"
   token: "token-test"
   model: "PP-OCRv6"
+  timeout_seconds: 120 # optional
 ```
 
 Use help for full options:

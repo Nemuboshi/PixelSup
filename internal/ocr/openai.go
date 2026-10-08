@@ -8,11 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -253,66 +251,4 @@ func shouldRetryOCRError(err error) bool {
 		return true
 	}
 	return false
-}
-
-func ocrOpenAIDigitsTextWithRetry(config OpenAILLMConfig, imagePath string, expectedCount int) (string, error) {
-	attempts := config.MaxRetries + 1
-	var lastErr error
-	for attempt := 0; attempt < attempts; attempt++ {
-		text, err := callOpenAIDigitsText(config, imagePath, expectedCount)
-		if err == nil {
-			return text, nil
-		}
-		lastErr = err
-		if !shouldRetryOCRError(err) || attempt >= attempts-1 {
-			break
-		}
-		if config.RetryBackoffSeconds > 0 {
-			backoffSeconds := config.RetryBackoffSeconds * math.Pow(2, float64(attempt))
-			sleepFn(time.Duration(backoffSeconds * float64(time.Second)))
-		}
-	}
-	return "", fmt.Errorf("OCR failed for sheet %s after %d attempts: %w", filepath.Base(imagePath), attempts, lastErr)
-}
-
-func ocrStrictLines(
-	provider string,
-	openAIConfig OpenAILLMConfig,
-	paddleConfig PaddleOCRConfig,
-	imagePath string,
-	expectedCount int,
-) ([]string, error) {
-	var lastLines []string
-	for attempt := 1; attempt <= strictSplitMaxAttempts; attempt++ {
-		var (
-			text string
-			err  error
-		)
-		switch provider {
-		case ProviderOpenAILLM:
-			text, err = callOpenAIDigitsTextWithRetry(openAIConfig, imagePath, expectedCount)
-		case ProviderPaddleOCR:
-			text, err = callPaddleSheetTextWithRetry(paddleConfig, imagePath, expectedCount)
-		default:
-			return nil, fmt.Errorf("unsupported ocr provider: %s", provider)
-		}
-		if err != nil {
-			return nil, err
-		}
-		lines := splitLinesByDigitSeparatorRaw(text)
-		lastLines = lines
-		if len(lines) == expectedCount {
-			return lines, nil
-		}
-	}
-	return nil, fmt.Errorf(
-		"%w",
-		&ocrStrictSplitMismatchError{
-			SheetBaseName: filepath.Base(imagePath),
-			Expected:      expectedCount,
-			Got:           len(lastLines),
-			Attempts:      strictSplitMaxAttempts,
-			LastLines:     append([]string(nil), lastLines...),
-		},
-	)
 }

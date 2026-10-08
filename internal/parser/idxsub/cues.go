@@ -3,68 +3,84 @@ package idxsub
 import (
 	"errors"
 	"fmt"
+	"iter"
 	"pixelsup-go/internal/model"
 	"strconv"
 	"strings"
 )
 
 func ParseCuesAndFrames(idxText string, subData []byte) ([]model.RenderedCue, error) {
-	palette, entries, langIdx := parseIDXCore(idxText)
-	langSubstreamID := byte(0x20 + langIdx)
-	if len(entries) == 0 {
-		return []model.RenderedCue{}, nil
-	}
-
-	cues := make([]model.RenderedCue, 0, len(entries))
-	for i, entry := range entries {
-		start := entry.FilePos
-		if start < 0 || start >= len(subData) {
-			return nil, fmt.Errorf("idx entry %d filepos out of range: %d", i, start)
-		}
-
-		end := len(subData)
-		if i+1 < len(entries) && entries[i+1].FilePos < end {
-			end = entries[i+1].FilePos
-		}
-		if end < start {
-			end = start
-		}
-
-		packet, err := extractSPUPacketForSubstream(subData, start, end, langSubstreamID)
-		if err != nil && errors.Is(err, errNoSubtitlePayload) {
-			// Some streams carry sparse packets for a selected language; when the
-			// preferred stream id is absent in this span, fall back to any subtitle
-			// substream to preserve legacy tolerance instead of hard-failing.
-			packet, err = extractSPUPacket(subData, start, end)
-		}
+	cues := make([]model.RenderedCue, 0)
+	for cue, err := range IterateCues(idxText, subData) {
 		if err != nil {
-			return nil, fmt.Errorf("extract SPU packet for entry %d: %w", i, err)
+			return nil, err
 		}
-
-		frame, err := decodeSPUPacket(packet, palette)
-		if err != nil {
-			return nil, fmt.Errorf("decode SPU packet for entry %d: %w", i, err)
-		}
-
-		endMS := entry.StartMS + defaultCueDuration
-		if i+1 < len(entries) {
-			endMS = entries[i+1].StartMS
-		}
-		if endMS <= entry.StartMS {
-			endMS = entry.StartMS + minCueDuration
-		}
-
-		cues = append(cues, model.RenderedCue{
-			Cue: model.SubtitleCue{
-				Index:   i + 1,
-				StartMS: entry.StartMS,
-				EndMS:   endMS,
-			},
-			Frame: frame,
-		})
+		cues = append(cues, cue)
 	}
-
 	return cues, nil
+}
+
+// IterateCues is the streaming form of ParseCuesAndFrames: SPU packets are
+// extracted and decoded one entry at a time so callers can release each frame
+// before the next is decoded.
+func IterateCues(idxText string, subData []byte) iter.Seq2[model.RenderedCue, error] {
+	return func(yield func(model.RenderedCue, error) bool) {
+		palette, entries, langIdx := parseIDXCore(idxText)
+		langSubstreamID := byte(0x20 + langIdx)
+
+		for i, entry := range entries {
+			start := entry.FilePos
+			if start < 0 || start >= len(subData) {
+				yield(model.RenderedCue{}, fmt.Errorf("idx entry %d filepos out of range: %d", i, start))
+				return
+			}
+
+			end := len(subData)
+			if i+1 < len(entries) && entries[i+1].FilePos < end {
+				end = entries[i+1].FilePos
+			}
+			if end < start {
+				end = start
+			}
+
+			packet, err := extractSPUPacketForSubstream(subData, start, end, langSubstreamID)
+			if err != nil && errors.Is(err, errNoSubtitlePayload) {
+				// Some streams carry sparse packets for a selected language; when the
+				// preferred stream id is absent in this span, fall back to any subtitle
+				// substream to preserve legacy tolerance instead of hard-failing.
+				packet, err = extractSPUPacket(subData, start, end)
+			}
+			if err != nil {
+				yield(model.RenderedCue{}, fmt.Errorf("extract SPU packet for entry %d: %w", i, err))
+				return
+			}
+
+			frame, err := decodeSPUPacket(packet, palette)
+			if err != nil {
+				yield(model.RenderedCue{}, fmt.Errorf("decode SPU packet for entry %d: %w", i, err))
+				return
+			}
+
+			endMS := entry.StartMS + defaultCueDuration
+			if i+1 < len(entries) {
+				endMS = entries[i+1].StartMS
+			}
+			if endMS <= entry.StartMS {
+				endMS = entry.StartMS + minCueDuration
+			}
+
+			if !yield(model.RenderedCue{
+				Cue: model.SubtitleCue{
+					Index:   i + 1,
+					StartMS: entry.StartMS,
+					EndMS:   endMS,
+				},
+				Frame: frame,
+			}, nil) {
+				return
+			}
+		}
+	}
 }
 
 func parsePaletteLine(line string, palette []uint32) {

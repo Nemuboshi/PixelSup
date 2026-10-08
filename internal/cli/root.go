@@ -3,6 +3,8 @@ package cli
 import (
 	"fmt"
 	"io"
+
+	"pixelsup-go/internal/ocr"
 )
 
 // Command describes one CLI subcommand without an external command framework.
@@ -20,10 +22,13 @@ func (c *Command) Name() string {
 // RootCommand manages top-level dispatch for parse/export/ocr subcommands.
 type RootCommand struct {
 	commands map[string]*Command
+	// ocrRunner executes the ocr stage; replaceable in tests.
+	ocrRunner OCRRunFunc
 }
 
 // BuildRootCommand constructs the root CLI command with currently supported subcommands.
 func BuildRootCommand() *RootCommand {
+	root := &RootCommand{ocrRunner: ocr.RunOCROnOutput}
 	parseCmd := &Command{
 		name:        "parse",
 		description: "Parse .sup, .idx(+.sub), or numbered image dirs into sheets + timeline outputs.",
@@ -37,16 +42,17 @@ func BuildRootCommand() *RootCommand {
 	ocrCmd := &Command{
 		name:        "ocr",
 		description: "Run OCR on composed sheets and backfill subtitle text.",
-		run:         runOCRCommand,
-	}
-
-	return &RootCommand{
-		commands: map[string]*Command{
-			parseCmd.name:  parseCmd,
-			exportCmd.name: exportCmd,
-			ocrCmd.name:    ocrCmd,
+		run: func(args []string, out io.Writer) error {
+			return runOCRCommand(args, out, root.ocrRunner)
 		},
 	}
+
+	root.commands = map[string]*Command{
+		parseCmd.name:  parseCmd,
+		exportCmd.name: exportCmd,
+		ocrCmd.name:    ocrCmd,
+	}
+	return root
 }
 
 // Commands returns all direct child subcommands.

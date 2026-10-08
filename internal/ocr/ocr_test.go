@@ -19,6 +19,17 @@ import (
 	"time"
 )
 
+// runWithProvider loads the config and runs the OCR core with an injected
+// provider, replacing the old package-level stub variables.
+func runWithProvider(t *testing.T, dir, cfgPath string, provider Provider, strict bool, progress ProgressFunc) (string, error) {
+	t.Helper()
+	config, err := LoadOCRConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	return runOCROnOutput(dir, config, provider, strict, "", progress)
+}
+
 func writeTinyPNG(t *testing.T, path string) {
 	t.Helper()
 	data := []byte{
@@ -490,8 +501,7 @@ func TestRunOCROnOutputBackfillsTimeline(t *testing.T) {
 		t.Fatalf("write timeline: %v", err)
 	}
 
-	orig := callOpenAIDigitsTextWithRetry
-	callOpenAIDigitsTextWithRetry = func(_ OpenAILLMConfig, imagePath string, expectedCount int) (string, error) {
+	provider := ProviderFunc(func(imagePath string, expectedCount int, _ string) (string, error) {
 		switch filepath.Base(imagePath) {
 		case "sheet_0001.png":
 			if expectedCount != 2 {
@@ -506,10 +516,9 @@ func TestRunOCROnOutputBackfillsTimeline(t *testing.T) {
 		default:
 			return "", fmt.Errorf("unexpected sheet: %s", imagePath)
 		}
-	}
-	t.Cleanup(func() { callOpenAIDigitsTextWithRetry = orig })
+	})
 
-	outPath, err := RunOCROnOutput(root, cfg, false, nil)
+	outPath, err := runWithProvider(t, root, cfg, provider, false, nil)
 	if err != nil {
 		t.Fatalf("run ocr: %v", err)
 	}
@@ -538,8 +547,7 @@ func TestRunOCROnOutputReportsProgressAndWritesTimelineFile(t *testing.T) {
 		t.Fatalf("write mapping: %v", err)
 	}
 
-	orig := callOpenAIDigitsTextWithRetry
-	callOpenAIDigitsTextWithRetry = func(_ OpenAILLMConfig, imagePath string, expectedCount int) (string, error) {
+	provider := ProviderFunc(func(imagePath string, expectedCount int, _ string) (string, error) {
 		switch filepath.Base(imagePath) {
 		case "sheet_0001.png":
 			if expectedCount != 1 {
@@ -554,8 +562,7 @@ func TestRunOCROnOutputReportsProgressAndWritesTimelineFile(t *testing.T) {
 		default:
 			return "", fmt.Errorf("unexpected sheet: %s", imagePath)
 		}
-	}
-	t.Cleanup(func() { callOpenAIDigitsTextWithRetry = orig })
+	})
 
 	type progressEvent struct {
 		done      int
@@ -567,7 +574,7 @@ func TestRunOCROnOutputReportsProgressAndWritesTimelineFile(t *testing.T) {
 		events = append(events, progressEvent{done: done, total: total, sheetName: sheetName})
 	}
 
-	outPath, err := RunOCROnOutput(root, cfg, false, progress)
+	outPath, err := runWithProvider(t, root, cfg, provider, false, progress)
 	if err != nil {
 		t.Fatalf("run ocr: %v", err)
 	}
@@ -580,11 +587,19 @@ func TestRunOCROnOutputReportsProgressAndWritesTimelineFile(t *testing.T) {
 	if events[0] != (progressEvent{done: 0, total: 2, sheetName: ""}) {
 		t.Fatalf("unexpected first progress event: %+v", events[0])
 	}
-	if events[1] != (progressEvent{done: 1, total: 2, sheetName: "sheet_0001.png"}) {
-		t.Fatalf("unexpected second progress event: %+v", events[1])
+	// Sheets run concurrently, so completion order is not deterministic;
+	// assert the two completions as a set.
+	if events[1].done != 1 || events[2].done != 2 {
+		t.Fatalf("unexpected completion sequence: %+v", events)
 	}
-	if events[2] != (progressEvent{done: 2, total: 2, sheetName: "sheet_0002.png"}) {
-		t.Fatalf("unexpected third progress event: %+v", events[2])
+	completed := map[string]bool{events[1].sheetName: true, events[2].sheetName: true}
+	if !completed["sheet_0001.png"] || !completed["sheet_0002.png"] {
+		t.Fatalf("unexpected completed sheets: %+v", events)
+	}
+	for _, event := range events[1:] {
+		if event.total != 2 {
+			t.Fatalf("unexpected total in progress event: %+v", event)
+		}
 	}
 }
 
@@ -593,7 +608,7 @@ func TestRunOCROnOutputMissingMappingAndEmptyMapping(t *testing.T) {
 	cfg := writeConfig(t, root, nil)
 
 	t.Run("missing mapping.json", func(t *testing.T) {
-		_, err := RunOCROnOutput(root, cfg, false, nil)
+		_, err := RunOCROnOutput(root, cfg, false, "", nil)
 		if err == nil || !strings.Contains(err.Error(), "mapping.json not found") {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -603,7 +618,7 @@ func TestRunOCROnOutputMissingMappingAndEmptyMapping(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(root, "mapping.json"), []byte(`{"items":[]}`), 0o644); err != nil {
 			t.Fatalf("write mapping: %v", err)
 		}
-		_, err := RunOCROnOutput(root, cfg, false, nil)
+		_, err := RunOCROnOutput(root, cfg, false, "", nil)
 		if err == nil || !strings.Contains(err.Error(), "mapping.json contains no items") {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -617,7 +632,7 @@ func TestRunOCROnOutputMissingSheetImage(t *testing.T) {
 		t.Fatalf("write mapping: %v", err)
 	}
 
-	_, err := RunOCROnOutput(root, cfg, false, nil)
+	_, err := RunOCROnOutput(root, cfg, false, "", nil)
 	if err == nil || !strings.Contains(err.Error(), "sheet image missing") {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -636,13 +651,11 @@ func TestRunOCROnOutputFallsBackToImageMarkerWhenOCRTextEmpty(t *testing.T) {
 		t.Fatalf("write mapping: %v", err)
 	}
 
-	orig := callOpenAIDigitsTextWithRetry
-	callOpenAIDigitsTextWithRetry = func(_ OpenAILLMConfig, _ string, _ int) (string, error) {
+	provider := ProviderFunc(func(_ string, _ int, _ string) (string, error) {
 		return "   ", nil
-	}
-	t.Cleanup(func() { callOpenAIDigitsTextWithRetry = orig })
+	})
 
-	outPath, err := RunOCROnOutput(root, cfg, false, nil)
+	outPath, err := runWithProvider(t, root, cfg, provider, false, nil)
 	if err != nil {
 		t.Fatalf("run ocr: %v", err)
 	}
@@ -669,13 +682,11 @@ func TestRunOCROnOutputDigitsModeSplitsBySeparator(t *testing.T) {
 		t.Fatalf("write mapping: %v", err)
 	}
 
-	orig := callOpenAIDigitsTextWithRetry
-	callOpenAIDigitsTextWithRetry = func(_ OpenAILLMConfig, _ string, _ int) (string, error) {
+	provider := ProviderFunc(func(_ string, _ int, _ string) (string, error) {
 		return "第一行 0123456789 第二行", nil
-	}
-	t.Cleanup(func() { callOpenAIDigitsTextWithRetry = orig })
+	})
 
-	outPath, err := RunOCROnOutput(root, cfg, false, nil)
+	outPath, err := runWithProvider(t, root, cfg, provider, false, nil)
 	if err != nil {
 		t.Fatalf("run ocr: %v", err)
 	}
@@ -707,22 +718,20 @@ func TestRunOCROnOutputOpenAIProcessesSheetsConcurrently(t *testing.T) {
 		t.Fatalf("write mapping: %v", err)
 	}
 
-	orig := callOpenAIDigitsTextWithRetry
 	var inFlight atomic.Int32
 	entered := make(chan string, 2)
 	release := make(chan struct{})
-	callOpenAIDigitsTextWithRetry = func(_ OpenAILLMConfig, imagePath string, _ int) (string, error) {
+	provider := ProviderFunc(func(imagePath string, _ int, _ string) (string, error) {
 		inFlight.Add(1)
 		defer inFlight.Add(-1)
 		entered <- filepath.Base(imagePath)
 		<-release
 		return "line", nil
-	}
-	t.Cleanup(func() { callOpenAIDigitsTextWithRetry = orig })
+	})
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := RunOCROnOutput(root, cfg, false, nil)
+		_, err := runWithProvider(t, root, cfg, provider, false, nil)
 		done <- err
 	}()
 
@@ -765,18 +774,16 @@ func TestRunOCROnOutputOpenAIStrictRetriesUntilCountsMatch(t *testing.T) {
 		t.Fatalf("write mapping: %v", err)
 	}
 
-	orig := callOpenAIDigitsTextWithRetry
 	var calls atomic.Int32
-	callOpenAIDigitsTextWithRetry = func(_ OpenAILLMConfig, _ string, _ int) (string, error) {
+	provider := ProviderFunc(func(_ string, _ int, _ string) (string, error) {
 		n := calls.Add(1)
 		if n < 3 {
 			return "only one line", nil
 		}
 		return "第一行 0123456789 第二行", nil
-	}
-	t.Cleanup(func() { callOpenAIDigitsTextWithRetry = orig })
+	})
 
-	outPath, err := RunOCROnOutput(root, cfg, true, nil)
+	outPath, err := runWithProvider(t, root, cfg, provider, true, nil)
 	if err != nil {
 		t.Fatalf("run ocr strict: %v", err)
 	}
@@ -807,15 +814,13 @@ func TestRunOCROnOutputOpenAIStrictFailsAfterFiveMismatches(t *testing.T) {
 		t.Fatalf("write mapping: %v", err)
 	}
 
-	orig := callOpenAIDigitsTextWithRetry
 	var calls atomic.Int32
-	callOpenAIDigitsTextWithRetry = func(_ OpenAILLMConfig, _ string, _ int) (string, error) {
+	provider := ProviderFunc(func(_ string, _ int, _ string) (string, error) {
 		calls.Add(1)
 		return "still one line", nil
-	}
-	t.Cleanup(func() { callOpenAIDigitsTextWithRetry = orig })
+	})
 
-	_, err := RunOCROnOutput(root, cfg, true, nil)
+	_, err := runWithProvider(t, root, cfg, provider, true, nil)
 	if err == nil || !strings.Contains(err.Error(), "strict OCR split count mismatch") {
 		t.Fatalf("unexpected strict mismatch error: %v", err)
 	}
@@ -849,18 +854,16 @@ func TestRunOCROnOutputPaddleStrictRetriesUntilCountsMatch(t *testing.T) {
 		t.Fatalf("write mapping: %v", err)
 	}
 
-	orig := callPaddleSheetTextWithRetry
 	var calls atomic.Int32
-	callPaddleSheetTextWithRetry = func(_ PaddleOCRConfig, _ string, _ int) (string, error) {
+	provider := ProviderFunc(func(_ string, _ int, _ string) (string, error) {
 		n := calls.Add(1)
 		if n < 3 {
 			return "only one line", nil
 		}
 		return "第一行 0123456789 第二行", nil
-	}
-	t.Cleanup(func() { callPaddleSheetTextWithRetry = orig })
+	})
 
-	outPath, err := RunOCROnOutput(root, cfg, true, nil)
+	outPath, err := runWithProvider(t, root, cfg, provider, true, nil)
 	if err != nil {
 		t.Fatalf("run paddle strict: %v", err)
 	}
@@ -893,9 +896,8 @@ func TestRunOCROnOutputStrictMismatchContinuesOtherSheets(t *testing.T) {
 		t.Fatalf("write mapping: %v", err)
 	}
 
-	orig := callOpenAIDigitsTextWithRetry
 	var sheet2Calls atomic.Int32
-	callOpenAIDigitsTextWithRetry = func(_ OpenAILLMConfig, imagePath string, _ int) (string, error) {
+	provider := ProviderFunc(func(imagePath string, _ int, _ string) (string, error) {
 		switch filepath.Base(imagePath) {
 		case "sheet_0001.png":
 			return "always wrong", nil
@@ -905,10 +907,9 @@ func TestRunOCROnOutputStrictMismatchContinuesOtherSheets(t *testing.T) {
 		default:
 			return "", fmt.Errorf("unexpected sheet: %s", imagePath)
 		}
-	}
-	t.Cleanup(func() { callOpenAIDigitsTextWithRetry = orig })
+	})
 
-	outPath, err := RunOCROnOutput(root, cfg, true, nil)
+	outPath, err := runWithProvider(t, root, cfg, provider, true, nil)
 	if err == nil || !strings.Contains(err.Error(), "strict OCR mismatches") {
 		t.Fatalf("expected strict mismatch summary error, got: %v", err)
 	}
@@ -926,25 +927,20 @@ func TestRunOCROnOutputStrictMismatchContinuesOtherSheets(t *testing.T) {
 }
 
 func TestDigitsTextWithRetryRetriesTransientFailures(t *testing.T) {
-	cfg := OpenAILLMConfig{MaxRetries: 2, RetryBackoffSeconds: 0}
-	origCall := callOpenAIDigitsText
-	origSleep := sleepFn
-	defer func() {
-		callOpenAIDigitsText = origCall
-		sleepFn = origSleep
-	}()
-	sleepFn = func(_ time.Duration) {}
-
 	calls := 0
-	callOpenAIDigitsText = func(_ OpenAILLMConfig, _ string, _ int) (string, error) {
-		calls++
-		if calls == 1 {
-			return "", context.DeadlineExceeded
-		}
-		return "ok", nil
+	provider := &openAIProvider{
+		config: OpenAILLMConfig{MaxRetries: 2, RetryBackoffSeconds: 0},
+		call: func(_ OpenAILLMConfig, _ string, _ int) (string, error) {
+			calls++
+			if calls == 1 {
+				return "", context.DeadlineExceeded
+			}
+			return "ok", nil
+		},
+		sleep: func(_ time.Duration) {},
 	}
 
-	got, err := ocrOpenAIDigitsTextWithRetry(cfg, "sheet_0001.png", 1)
+	got, err := provider.SheetText("sheet_0001.png", 1, "")
 	if err != nil || got != "ok" {
 		t.Fatalf("retry wrapper returned (%q, %v)", got, err)
 	}
@@ -1050,7 +1046,7 @@ func TestPaddleSheetTextReconstructsLinesFromPrunedTextBoxes(t *testing.T) {
 	defer server.Close()
 
 	cfg := PaddleOCRConfig{APIURL: server.URL + "/ocr", Token: "test-token"}
-	text, err := paddleSheetText(cfg, imagePath, 2)
+	text, err := paddleSheetText(cfg, imagePath, "")
 	if err != nil {
 		t.Fatalf("paddle sheet text: %v", err)
 	}
@@ -1076,7 +1072,7 @@ func TestPaddleSheetTextReturnsAPIError(t *testing.T) {
 		Token:  "test-token",
 	}
 
-	_, err := paddleSheetText(cfg, imagePath, 1)
+	_, err := paddleSheetText(cfg, imagePath, "")
 	if err == nil || !strings.Contains(err.Error(), "OCR API request failed (502)") {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1098,7 +1094,7 @@ func TestPaddleSheetTextRejectsInvalidResponseJSON(t *testing.T) {
 		Token:  "test-token",
 	}
 
-	_, err := paddleSheetText(cfg, imagePath, 1)
+	_, err := paddleSheetText(cfg, imagePath, "")
 	if err == nil || !strings.Contains(err.Error(), "decode paddle OCR response") {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1127,8 +1123,7 @@ func TestRunOCROnOutputPaddleAlignsAndFallsBack(t *testing.T) {
 		t.Fatalf("write mapping: %v", err)
 	}
 
-	orig := callPaddleSheetTextWithRetry
-	callPaddleSheetTextWithRetry = func(_ PaddleOCRConfig, imagePath string, expectedCount int) (string, error) {
+	provider := ProviderFunc(func(imagePath string, expectedCount int, _ string) (string, error) {
 		switch filepath.Base(imagePath) {
 		case "sheet_0001.png":
 			if expectedCount != 2 {
@@ -1140,10 +1135,9 @@ func TestRunOCROnOutputPaddleAlignsAndFallsBack(t *testing.T) {
 		default:
 			return "", fmt.Errorf("unexpected sheet: %s", imagePath)
 		}
-	}
-	t.Cleanup(func() { callPaddleSheetTextWithRetry = orig })
+	})
 
-	outPath, err := RunOCROnOutput(root, cfg, false, nil)
+	outPath, err := runWithProvider(t, root, cfg, provider, false, nil)
 	if err != nil {
 		t.Fatalf("run ocr: %v", err)
 	}
@@ -1175,22 +1169,20 @@ func TestRunOCROnOutputPaddleProcessesSheetsConcurrently(t *testing.T) {
 		t.Fatalf("write mapping: %v", err)
 	}
 
-	orig := callPaddleSheetTextWithRetry
 	var inFlight atomic.Int32
 	entered := make(chan string, 2)
 	release := make(chan struct{})
-	callPaddleSheetTextWithRetry = func(_ PaddleOCRConfig, imagePath string, _ int) (string, error) {
+	provider := ProviderFunc(func(imagePath string, _ int, _ string) (string, error) {
 		inFlight.Add(1)
 		defer inFlight.Add(-1)
 		entered <- filepath.Base(imagePath)
 		<-release
 		return "line", nil
-	}
-	t.Cleanup(func() { callPaddleSheetTextWithRetry = orig })
+	})
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := RunOCROnOutput(root, cfg, false, nil)
+		_, err := runWithProvider(t, root, cfg, provider, false, nil)
 		done <- err
 	}()
 
@@ -1241,7 +1233,6 @@ func TestRunOCROnOutputPaddleReportsProgressBeforeAllJobsAreScheduled(t *testing
 		t.Fatalf("write mapping: %v", err)
 	}
 
-	orig := callPaddleSheetTextWithRetry
 	releaseBySheet := map[string]chan struct{}{
 		"sheet_0001.png": make(chan struct{}),
 		"sheet_0002.png": make(chan struct{}),
@@ -1249,13 +1240,12 @@ func TestRunOCROnOutputPaddleReportsProgressBeforeAllJobsAreScheduled(t *testing
 		"sheet_0004.png": make(chan struct{}),
 	}
 	entered := make(chan string, 4)
-	callPaddleSheetTextWithRetry = func(_ PaddleOCRConfig, imagePath string, _ int) (string, error) {
+	provider := ProviderFunc(func(imagePath string, _ int, _ string) (string, error) {
 		name := filepath.Base(imagePath)
 		entered <- name
 		<-releaseBySheet[name]
 		return "line", nil
-	}
-	t.Cleanup(func() { callPaddleSheetTextWithRetry = orig })
+	})
 
 	progressEvents := make(chan struct {
 		done      int
@@ -1264,7 +1254,7 @@ func TestRunOCROnOutputPaddleReportsProgressBeforeAllJobsAreScheduled(t *testing
 	}, 8)
 	done := make(chan error, 1)
 	go func() {
-		_, err := RunOCROnOutput(root, cfg, false, func(done, total int, sheetName string) {
+		_, err := runWithProvider(t, root, cfg, provider, false, func(done, total int, sheetName string) {
 			progressEvents <- struct {
 				done      int
 				total     int
@@ -1331,4 +1321,71 @@ func TestGetHTTPClientReusesClientByTimeout(t *testing.T) {
 	if firstTimeout != "5" || thirdTimeout != "6" {
 		t.Fatalf("unexpected client timeouts: first=%ss third=%ss", firstTimeout, thirdTimeout)
 	}
+}
+
+func TestPaddleProviderRetriesTransientFailures(t *testing.T) {
+	calls := 0
+	provider := &paddleProvider{
+		config: PaddleOCRConfig{APIURL: "https://paddle.example.test/ocr", Token: "k"},
+		call: func(_ PaddleOCRConfig, _ string, dumpPath string) (string, error) {
+			calls++
+			if dumpPath != "dump.jsonl" {
+				t.Fatalf("unexpected dump path: %q", dumpPath)
+			}
+			if calls == 1 {
+				return "", context.DeadlineExceeded
+			}
+			return "ok", nil
+		},
+		sleep: func(_ time.Duration) {},
+	}
+
+	got, err := provider.SheetText("sheet_0001.png", 1, "dump.jsonl")
+	if err != nil || got != "ok" {
+		t.Fatalf("paddle retry returned (%q, %v)", got, err)
+	}
+	if calls != 2 {
+		t.Fatalf("unexpected attempts: got=%d want=2", calls)
+	}
+}
+
+func TestNewProviderRejectsUnsupportedProvider(t *testing.T) {
+	_, err := newProvider(OCRConfig{Provider: "bad"})
+	if err == nil || !strings.Contains(err.Error(), "unsupported ocr provider") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestLoadOCRConfigPaddleTimeoutSeconds(t *testing.T) {
+	root := t.TempDir()
+
+	t.Run("custom timeout", func(t *testing.T) {
+		cfgPath := writePaddleConfig(t, root, "https://paddle.example.test/ocr", []string{"  timeout_seconds: 30"})
+		cfg, err := LoadOCRConfig(cfgPath)
+		if err != nil {
+			t.Fatalf("load config: %v", err)
+		}
+		if cfg.PaddleOCR.TimeoutSeconds != 30 {
+			t.Fatalf("unexpected paddle timeout: %d", cfg.PaddleOCR.TimeoutSeconds)
+		}
+	})
+
+	t.Run("default timeout", func(t *testing.T) {
+		cfgPath := writePaddleConfig(t, root, "https://paddle.example.test/ocr", nil)
+		cfg, err := LoadOCRConfig(cfgPath)
+		if err != nil {
+			t.Fatalf("load config: %v", err)
+		}
+		if cfg.PaddleOCR.TimeoutSeconds != paddleTimeoutSeconds {
+			t.Fatalf("unexpected default paddle timeout: %d", cfg.PaddleOCR.TimeoutSeconds)
+		}
+	})
+
+	t.Run("non-positive timeout", func(t *testing.T) {
+		cfgPath := writePaddleConfig(t, root, "https://paddle.example.test/ocr", []string{"  timeout_seconds: 0"})
+		_, err := LoadOCRConfig(cfgPath)
+		if err == nil || !strings.Contains(err.Error(), "paddle_ocr.timeout_seconds must be > 0") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
 }

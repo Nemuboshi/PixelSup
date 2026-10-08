@@ -2,12 +2,14 @@ package pipeline
 
 import (
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"pixelsup-go/internal/compose"
@@ -94,6 +96,165 @@ func TestParseImageDirectoryWritesArtifactsAndReportsProgress(t *testing.T) {
 	assertProgressCompleted(t, events, "Preprocessing", 2)
 	assertProgressCompleted(t, events, "Composing sheets", 1)
 	assertProgressCompleted(t, events, "Writing sheets", 1)
+}
+
+func TestParseStreamsMultipleSheets(t *testing.T) {
+	root := t.TempDir()
+	inputDir := filepath.Join(root, "frames")
+	outputDir := filepath.Join(root, "out")
+	if err := os.MkdirAll(inputDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"1.png", "2.png", "3.png"} {
+		writeTestPNG(t, filepath.Join(inputDir, name))
+	}
+
+	result, err := Parse(ParseOptions{
+		Input:    inputDir,
+		Output:   outputDir,
+		Limit:    2,
+		MaxWidth: 64,
+		Layout:   compose.LayoutNoRowIndex,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if result.Count != 2 {
+		t.Fatalf("sheet count = %d, want 2", result.Count)
+	}
+	for _, name := range []string{"sheet_0001.png", "sheet_0002.png"} {
+		assertFileExists(t, filepath.Join(outputDir, name))
+	}
+
+	mapping := readTestMapping(t, filepath.Join(outputDir, "mapping.json"))
+	if len(mapping.Items) != 3 {
+		t.Fatalf("mapping items = %d, want 3", len(mapping.Items))
+	}
+	if got := mapping.Items[2]; got.CueIndex != 3 || got.Sheet != "sheet_0002.png" || got.PositionInSheet != 1 {
+		t.Fatalf("unexpected third mapping item: %+v", got)
+	}
+}
+
+func TestParseFailsOnMidStreamDecodeError(t *testing.T) {
+	root := t.TempDir()
+	inputDir := filepath.Join(root, "frames")
+	outputDir := filepath.Join(root, "out")
+	if err := os.MkdirAll(inputDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestPNG(t, filepath.Join(inputDir, "1.png"))
+	// Second image decodes after the output dir was already prepared, exercising
+	// the mid-stream error path of the iterator.
+	if err := os.WriteFile(filepath.Join(inputDir, "2.png"), []byte("not-an-image"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := Parse(ParseOptions{
+		Input:    inputDir,
+		Output:   outputDir,
+		Limit:    6,
+		MaxWidth: 64,
+		Layout:   compose.LayoutNoRowIndex,
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "decode image") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestParallelForReturnsFirstError(t *testing.T) {
+	want := errors.New("boom")
+	var calls atomic.Int64
+	err := parallelFor(16, func(i int) error {
+		calls.Add(1)
+		if i == 3 {
+			return want
+		}
+		return nil
+	})
+	if !errors.Is(err, want) {
+		t.Fatalf("parallelFor error = %v, want %v", err, want)
+	}
+	if calls.Load() == 0 {
+		t.Fatal("parallelFor never invoked fn")
+	}
+	if err := parallelFor(0, func(i int) error { return want }); err != nil {
+		t.Fatalf("parallelFor(0) = %v, want nil", err)
+	}
+}
+
+// syntheticIDXSub writes a minimal one-cue .idx/.sub pair (2x2 subtitle) and
+// returns the .idx path.
+func syntheticIDXSub(t *testing.T, dir string) string {
+	t.Helper()
+	idxText := strings.Join([]string{
+		"palette: 000000, FF0000, 00FF00, 0000FF",
+		"timestamp: 00:00:01:000, filepos: 00000000",
+	}, "\n")
+	spu := []byte{
+		0x00, 0x19, 0x00, 0x08, 0x90, 0xA0, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x08,
+		0x05, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01,
+		0x06, 0x00, 0x04, 0x00, 0x05,
+		0xFF,
+	}
+	pes := []byte{0x00, 0x00, 0x01, 0xBD, 0x00, byte(len(spu) + 2), 0x0F, 0x20}
+	pes = append(pes, spu...)
+
+	idxPath := filepath.Join(dir, "movie.idx")
+	if err := os.WriteFile(idxPath, []byte(idxText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "movie.sub"), pes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return idxPath
+}
+
+func TestParseIDXEndToEnd(t *testing.T) {
+	root := t.TempDir()
+	idxPath := syntheticIDXSub(t, root)
+	outputDir := filepath.Join(root, "out")
+
+	result, err := Parse(ParseOptions{
+		Input:    idxPath,
+		Output:   outputDir,
+		Limit:    6,
+		MaxWidth: 64,
+		Layout:   compose.LayoutNoRowIndex,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if result.Count != 1 {
+		t.Fatalf("sheet count = %d, want 1", result.Count)
+	}
+
+	mapping := readTestMapping(t, filepath.Join(outputDir, "mapping.json"))
+	if len(mapping.Items) != 1 {
+		t.Fatalf("mapping items = %d, want 1", len(mapping.Items))
+	}
+	if got := mapping.Items[0]; got.CueIndex != 1 || got.StartMS != 1000 || got.EndMS != 3000 {
+		t.Fatalf("unexpected mapping item: %+v", got)
+	}
+}
+
+func TestParseIDXMissingSubFile(t *testing.T) {
+	root := t.TempDir()
+	idxPath := filepath.Join(root, "movie.idx")
+	if err := os.WriteFile(idxPath, []byte("timestamp: 00:00:01:000, filepos: 00000000"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := Parse(ParseOptions{
+		Input:    idxPath,
+		Output:   filepath.Join(root, "out"),
+		Limit:    6,
+		MaxWidth: 64,
+		Layout:   compose.LayoutNoRowIndex,
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "read matching .sub file") {
+		t.Fatalf("unexpected error: %v", err)
+	}
 }
 
 func TestParseRejectsImageNumberGap(t *testing.T) {

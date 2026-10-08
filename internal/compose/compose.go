@@ -65,75 +65,14 @@ func ComposeSheets(
 		if end > len(cues) {
 			end = len(cues)
 		}
-		chunk := cues[start:end]
-
-		maxWidth := 0
-		totalHeight := 0
-		minCueHeight := 0
-		for _, cue := range chunk {
-			if cue.Frame == nil {
-				return nil, nil, fmt.Errorf("cue index %d has nil frame", cue.Cue.Index)
-			}
-			bounds := cue.Frame.Bounds()
-			w := bounds.Dx()
-			h := bounds.Dy()
-			if w <= 0 || h <= 0 {
-				return nil, nil, fmt.Errorf("cue index %d has invalid frame size %dx%d", cue.Cue.Index, w, h)
-			}
-			if w > maxWidth {
-				maxWidth = w
-			}
-			totalHeight += h
-			if minCueHeight == 0 || h < minCueHeight {
-				minCueHeight = h
-			}
+		sheet, sheetPlacements, err := ComposeSheet(cues[start:end], sheetIdx, separatorHeight, layout)
+		if err != nil {
+			return nil, nil, err
 		}
-
-		rowGap := separatorHeight
-		if layout == LayoutDigits && rowGap < minCueHeight {
-			rowGap = minCueHeight
+		for index, placement := range sheetPlacements {
+			placements[index] = placement
 		}
-		if layout == LayoutDigits {
-			totalHeight += rowGap * len(chunk)
-		} else {
-			totalHeight += rowGap * (len(chunk) - 1)
-		}
-
-		canvas := image.NewRGBA(image.Rect(0, 0, maxWidth, totalHeight))
-		fillRect(canvas, canvas.Bounds(), black)
-
-		cueIndexes := make([]int, 0, len(chunk))
-		y := 0
-		for pos, cue := range chunk {
-			frameBounds := cue.Frame.Bounds()
-			w := frameBounds.Dx()
-			h := frameBounds.Dy()
-
-			x := (maxWidth - w) / 2
-			dst := image.Rect(x, y, x+w, y+h)
-			draw.Draw(canvas, dst, cue.Frame, frameBounds.Min, draw.Over)
-
-			positionInSheet := pos + 1
-			sheetName := fmt.Sprintf("sheet_%04d.png", sheetIdx)
-			placements[cue.Cue.Index] = model.CuePlacement{SheetName: sheetName, PositionInSheet: positionInSheet}
-			cueIndexes = append(cueIndexes, cue.Cue.Index)
-
-			y += h
-			if layout == LayoutDigits {
-				sepRect := image.Rect(0, y, canvas.Bounds().Dx(), y+rowGap)
-				drawDigitSeparatorRow(canvas, sepRect)
-				y += rowGap
-			} else if pos+1 < len(chunk) {
-				fillRect(canvas, image.Rect(0, y, canvas.Bounds().Dx(), y+rowGap), white)
-				y += rowGap
-			}
-		}
-
-		sheets = append(sheets, PlacedSheet{
-			Name:       fmt.Sprintf("sheet_%04d.png", sheetIdx),
-			Image:      canvas,
-			CueIndexes: cueIndexes,
-		})
+		sheets = append(sheets, sheet)
 		if progress != nil {
 			progress(sheetIdx, totalSheets)
 		}
@@ -142,14 +81,85 @@ func ComposeSheets(
 	return sheets, placements, nil
 }
 
-// ComposeSheetsWithDigitSeparator keeps the original digits-composed API.
-func ComposeSheetsWithDigitSeparator(
+// ComposeSheet stacks one chunk of cues into a single OCR sheet. sheetIdx is
+// 1-based and determines the sheet file name.
+func ComposeSheet(
 	cues []model.RenderedCue,
-	limit int,
+	sheetIdx int,
 	separatorHeight int,
-	progress ProgressFunc,
-) ([]PlacedSheet, map[int]model.CuePlacement, error) {
-	return ComposeSheets(cues, limit, separatorHeight, LayoutDigits, progress)
+	layout SheetLayout,
+) (PlacedSheet, map[int]model.CuePlacement, error) {
+	if layout != LayoutDigits && layout != LayoutNoRowIndex {
+		return PlacedSheet{}, nil, fmt.Errorf("unknown sheet layout %q", layout)
+	}
+
+	maxWidth := 0
+	totalHeight := 0
+	minCueHeight := 0
+	for _, cue := range cues {
+		if cue.Frame == nil {
+			return PlacedSheet{}, nil, fmt.Errorf("cue index %d has nil frame", cue.Cue.Index)
+		}
+		bounds := cue.Frame.Bounds()
+		w := bounds.Dx()
+		h := bounds.Dy()
+		if w <= 0 || h <= 0 {
+			return PlacedSheet{}, nil, fmt.Errorf("cue index %d has invalid frame size %dx%d", cue.Cue.Index, w, h)
+		}
+		if w > maxWidth {
+			maxWidth = w
+		}
+		totalHeight += h
+		if minCueHeight == 0 || h < minCueHeight {
+			minCueHeight = h
+		}
+	}
+
+	rowGap := separatorHeight
+	if layout == LayoutDigits && rowGap < minCueHeight {
+		rowGap = minCueHeight
+	}
+	if layout == LayoutDigits {
+		totalHeight += rowGap * len(cues)
+	} else {
+		totalHeight += rowGap * (len(cues) - 1)
+	}
+
+	canvas := image.NewRGBA(image.Rect(0, 0, maxWidth, totalHeight))
+	fillRect(canvas, canvas.Bounds(), black)
+
+	sheetName := fmt.Sprintf("sheet_%04d.png", sheetIdx)
+	placements := make(map[int]model.CuePlacement, len(cues))
+	cueIndexes := make([]int, 0, len(cues))
+	y := 0
+	for pos, cue := range cues {
+		frameBounds := cue.Frame.Bounds()
+		w := frameBounds.Dx()
+		h := frameBounds.Dy()
+
+		x := (maxWidth - w) / 2
+		dst := image.Rect(x, y, x+w, y+h)
+		draw.Draw(canvas, dst, cue.Frame, frameBounds.Min, draw.Over)
+
+		placements[cue.Cue.Index] = model.CuePlacement{SheetName: sheetName, PositionInSheet: pos + 1}
+		cueIndexes = append(cueIndexes, cue.Cue.Index)
+
+		y += h
+		if layout == LayoutDigits {
+			sepRect := image.Rect(0, y, canvas.Bounds().Dx(), y+rowGap)
+			drawDigitSeparatorRow(canvas, sepRect)
+			y += rowGap
+		} else if pos+1 < len(cues) {
+			fillRect(canvas, image.Rect(0, y, canvas.Bounds().Dx(), y+rowGap), white)
+			y += rowGap
+		}
+	}
+
+	return PlacedSheet{
+		Name:       sheetName,
+		Image:      canvas,
+		CueIndexes: cueIndexes,
+	}, placements, nil
 }
 
 // fillRect paints a solid color in RGBA space with explicit clipping.

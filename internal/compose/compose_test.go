@@ -25,12 +25,12 @@ func cue(index, w, h int) model.RenderedCue {
 	}
 }
 
-func TestComposeSheetsWithDigitSeparatorKeepsCuePlacements(t *testing.T) {
+func TestComposeSheetsDigitsKeepsCuePlacements(t *testing.T) {
 	cues := []model.RenderedCue{cue(1, 12, 4), cue(2, 12, 4), cue(3, 12, 4)}
 
-	sheets, placements, err := ComposeSheetsWithDigitSeparator(cues, 10, 6, nil)
+	sheets, placements, err := ComposeSheets(cues, 10, 6, LayoutDigits, nil)
 	if err != nil {
-		t.Fatalf("ComposeSheetsWithDigitSeparator() error = %v", err)
+		t.Fatalf("ComposeSheets() error = %v", err)
 	}
 	if len(sheets) != 1 {
 		t.Fatalf("len(sheets) = %d, want 1", len(sheets))
@@ -79,12 +79,12 @@ func TestComposeSheetsWithDigitSeparatorKeepsCuePlacements(t *testing.T) {
 	}
 }
 
-func TestComposeSheetsWithDigitSeparatorUsesMinCueHeightPerSheet(t *testing.T) {
+func TestComposeSheetsDigitsUsesMinCueHeightPerSheet(t *testing.T) {
 	cues := []model.RenderedCue{cue(1, 40, 30), cue(2, 40, 20)}
 
-	sheets, _, err := ComposeSheetsWithDigitSeparator(cues, 10, 5, nil)
+	sheets, _, err := ComposeSheets(cues, 10, 5, LayoutDigits, nil)
 	if err != nil {
-		t.Fatalf("ComposeSheetsWithDigitSeparator() error = %v", err)
+		t.Fatalf("ComposeSheets() error = %v", err)
 	}
 	// Separator is max(param=5, min cue height=20) => 20.
 	// Total height includes a trailing separator row: 30 + 20 + 20 + 20.
