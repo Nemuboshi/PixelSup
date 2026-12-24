@@ -93,3 +93,123 @@ func packet(pts int, segType byte, body []byte) []byte {
 	out = append(out, body...)
 	return out
 }
+
+func TestParseCuesAndFrames_ClearDisplaySetEndsCue(t *testing.T) {
+	pcs := func(pts int, objectID int) []byte {
+		body := []byte{
+			0x00, 0x00, // video width (unused here)
+			0x00, 0x00, // video height (unused here)
+			0x00,       // frame rate (unused)
+			0x00, 0x00, // composition number
+			0x00, // composition state
+			0x00, // palette update flag
+			0x00, // palette id
+			0x01, // one composition object
+			byte(objectID >> 8), byte(objectID),
+			0x00,       // window id
+			0x00,       // crop flag off
+			0x00, 0x0A, // x
+			0x00, 0x14, // y
+		}
+		return packet(pts, 0x16, body)
+	}
+
+	clearPCS := func(pts int) []byte {
+		body := []byte{
+			0x00, 0x00,
+			0x00, 0x00,
+			0x00,
+			0x00, 0x00,
+			0x00,
+			0x00,
+			0x00, // palette id
+			0x00, // no composition objects -> clears the screen
+		}
+		return packet(pts, 0x16, body)
+	}
+
+	pds := packet(0, 0x14, []byte{0x00, 0x00, 0x01, 0xEB, 0x80, 0x80, 0xFF})
+
+	odsBody := []byte{
+		0x00, 0x01, // object id
+		0x00,             // version
+		0xC0,             // first+last
+		0x00, 0x00, 0x05, // object data length (4 + 1 RLE byte)
+		0x00, 0x01, // width
+		0x00, 0x01, // height
+		0x01, // RLE payload
+	}
+	ods := packet(0, 0x15, odsBody)
+	end := func(pts int) []byte { return packet(pts, 0x80, nil) }
+
+	// Two cues, each followed by a clear display set, with a silent gap between
+	// them. Cue durations must follow the clear events, not the next cue start.
+	data := make([]byte, 0, 512)
+	data = append(data, pds...)
+	data = append(data, ods...)
+	data = append(data, pcs(90_000, 1)...)
+	data = append(data, end(90_000)...)
+	data = append(data, clearPCS(135_000)...) // 1500ms: screen goes blank
+	data = append(data, end(135_000)...)
+	data = append(data, pcs(270_000, 1)...) // 3000ms: second cue appears
+	data = append(data, end(270_000)...)
+	data = append(data, clearPCS(315_000)...) // 3500ms
+	data = append(data, end(315_000)...)
+
+	cues, err := ParseCuesAndFrames(data)
+	if err != nil {
+		t.Fatalf("ParseCuesAndFrames() error = %v", err)
+	}
+	if len(cues) != 2 {
+		t.Fatalf("len(cues) = %d, want 2", len(cues))
+	}
+	if cues[0].Cue.StartMS != 1000 || cues[0].Cue.EndMS != 1500 {
+		t.Fatalf("cue[0] timeline = %d..%d, want 1000..1500", cues[0].Cue.StartMS, cues[0].Cue.EndMS)
+	}
+	if cues[1].Cue.StartMS != 3000 || cues[1].Cue.EndMS != 3500 {
+		t.Fatalf("cue[1] timeline = %d..%d, want 3000..3500", cues[1].Cue.StartMS, cues[1].Cue.EndMS)
+	}
+}
+
+func TestParseCuesAndFrames_TruncatesPartialMilliseconds(t *testing.T) {
+	// 90_045 ticks is exactly 1000.5ms. Rounding would report 1001ms, which no
+	// other SRT tool does for the same source.
+	pts := 90_045
+	body := []byte{
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, // composition state
+		0x00, // palette update flag
+		0x00, // palette id
+		0x00, // no objects: a clear-only display set
+	}
+	data := make([]byte, 0, 256)
+	data = append(data, packet(0, 0x14, []byte{0x00, 0x00, 0x01, 0xEB, 0x80, 0x80, 0xFF})...)
+	pcsBody := append([]byte{}, body...)
+	pcsBody[10] = 0x01 // one composition object
+	pcsBody = append(pcsBody,
+		0x00, 0x01, // object id
+		0x00, // window id
+		0x00, // crop flag off
+		0x00, 0x0A, 0x00, 0x14,
+	)
+	odsBody := []byte{
+		0x00, 0x01, 0x00, 0xC0,
+		0x00, 0x00, 0x05,
+		0x00, 0x01, 0x00, 0x01,
+		0x01,
+	}
+	data = append(data, packet(0, 0x15, odsBody)...)
+	data = append(data, packet(pts, 0x16, pcsBody)...)
+	data = append(data, packet(pts, 0x80, nil)...)
+
+	cues, err := ParseCuesAndFrames(data)
+	if err != nil {
+		t.Fatalf("ParseCuesAndFrames() error = %v", err)
+	}
+	if len(cues) != 1 {
+		t.Fatalf("len(cues) = %d, want 1", len(cues))
+	}
+	if cues[0].Cue.StartMS != 1000 {
+		t.Fatalf("cue[0].StartMS = %d, want 1000 (truncated, not rounded)", cues[0].Cue.StartMS)
+	}
+}

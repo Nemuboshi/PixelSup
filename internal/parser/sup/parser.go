@@ -5,7 +5,6 @@ import (
 	"image"
 	"image/draw"
 	"iter"
-	"math"
 
 	"pixelsup-go/internal/model"
 )
@@ -69,10 +68,12 @@ type frameAtPTS struct {
 //   - PCS updates the active display state (timing, palette id, object placements).
 //   - PDS updates palette entries by palette id.
 //   - ODS assembles RLE object payloads (including multi-segment objects).
-//   - END finalizes one display set into one RGBA frame.
+//   - END finalizes one display set into one RGBA frame, or clears the screen
+//     when the display set carries no composition objects.
 //
-// Timing conversion follows PGS 90kHz ticks -> milliseconds with the same
-// compatibility fallbacks used by the Python implementation.
+// Timing conversion follows PGS 90kHz ticks -> milliseconds by truncation,
+// matching the millisecond values other SRT tooling produces for the same
+// source.
 func ParseCuesAndFrames(data []byte) ([]model.RenderedCue, error) {
 	rendered := make([]model.RenderedCue, 0)
 	for cue, err := range IterateCues(data) {
@@ -86,8 +87,8 @@ func ParseCuesAndFrames(data []byte) ([]model.RenderedCue, error) {
 
 // IterateCues is the streaming form of ParseCuesAndFrames: frames are rendered
 // and yielded one display set at a time so callers can release each frame
-// before the next is decoded. A cue's EndMS depends on the next cue's start,
-// so iteration keeps a one-frame lookahead.
+// before the next is decoded. A cue ends at the display set that clears the
+// screen, so iteration keeps a one-cue lookahead.
 func IterateCues(data []byte) iter.Seq2[model.RenderedCue, error] {
 	return func(yield func(model.RenderedCue, error) bool) {
 		segments, err := ParseSegments(data)
@@ -105,7 +106,7 @@ func IterateCues(data []byte) iter.Seq2[model.RenderedCue, error] {
 		var pending *frameAtPTS
 		emit := func(f frameAtPTS, endMS int) bool {
 			index++
-			startMS := int(math.Round(float64(f.pts90k) / 90.0))
+			startMS := ptsToMS(f.pts90k)
 			if endMS <= startMS {
 				// Keep cues visible when timestamps are duplicated or out-of-order.
 				endMS = startMS + 500
@@ -143,10 +144,25 @@ func IterateCues(data []byte) iter.Seq2[model.RenderedCue, error] {
 				}
 
 			case segmentEND:
+				// An empty display set clears the screen: the picture disappears at
+				// this PTS, so it ends the pending cue. Ending cues at the next cue's
+				// start instead would stretch each line across the silent gap after it.
+				if len(state.compositionObjects) == 0 {
+					if pending != nil {
+						if !emit(*pending, ptsToMS(state.pts90k)) {
+							return
+						}
+						pending = nil
+					}
+					state = displaySetState{}
+					continue
+				}
 				if frame, ok := finalizeDisplaySet(state, palettes, objects); ok {
 					current := frameAtPTS{pts90k: state.pts90k, frame: frame}
+					// A cue still pending here means the source never emitted a clear
+					// set, so keep the back-to-back fallback instead of dropping it.
 					if pending != nil {
-						if !emit(*pending, int(math.Round(float64(current.pts90k)/90.0))) {
+						if !emit(*pending, ptsToMS(current.pts90k)) {
 							return
 						}
 					}
@@ -157,11 +173,21 @@ func IterateCues(data []byte) iter.Seq2[model.RenderedCue, error] {
 			}
 		}
 
+		// A trailing cue with no clear display set stays on screen for a fixed tail.
 		if pending != nil {
-			startMS := int(math.Round(float64(pending.pts90k) / 90.0))
-			emit(*pending, startMS+2_000)
+			emit(*pending, ptsToMS(pending.pts90k)+2_000)
 		}
 	}
+}
+
+// ptsToMS converts a PGS 90kHz timestamp to milliseconds by truncation. Other
+// SRT tooling truncates too, so rounding would shift every cue by 1ms and stop
+// this output from lining up with existing subtitles for the same source.
+func ptsToMS(pts90k int) int {
+	if pts90k < 0 {
+		return 0
+	}
+	return pts90k / 90
 }
 
 func parsePCS(body []byte, pts90k int) (displaySetState, error) {
